@@ -29,6 +29,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let loginItemApprovalButton = NSButton()
     private let gestureSwitch = NSSwitch()
     private let gestureFingerCountPopup = NSPopUpButton()
+    private let gestureHintLabel = NSTextField(wrappingLabelWithString: "")
     private let feedbackLabel = NSTextField(wrappingLabelWithString: "")
     private var transientFeedback: Feedback?
 
@@ -47,7 +48,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         shortcutRecorder = ShortcutRecorderView(localizer: localizer)
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 430),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 500),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -79,6 +80,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         loginItemLabel.stringValue = localizer.string("settings.launch-at-login")
         gestureLabel.stringValue = localizer.string("settings.trackpad-gesture")
         gestureFingerCountLabel.stringValue = localizer.string("settings.gesture-finger-count")
+        gestureHintLabel.stringValue = localizer.string("settings.gesture-finger-count.spotlight-hint")
         clearShortcutButton.title = localizer.string("settings.shortcut.clear")
         loginItemApprovalButton.title = localizer.string("settings.launch-at-login.open-settings")
 
@@ -88,7 +90,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         refreshShortcutState()
         refreshLoginItemState()
         gestureSwitch.state = preferences.gestureEnabled ? .on : .off
+        refreshGestureHint()
         refreshFeedback()
+    }
+
+    /// The four-finger pinch can collide with the system's Spotlight Apps gesture.
+    private func refreshGestureHint() {
+        gestureHintLabel.isHidden = preferences.gestureFingerCount != .four
     }
 
     /// Whether the login item waits for approval in System Settings (diagnostics and tests).
@@ -160,6 +168,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         gestureSwitch.target = self
         gestureSwitch.action = #selector(gestureChanged(_:))
 
+        gestureHintLabel.textColor = .secondaryLabelColor
+        gestureHintLabel.font = .systemFont(ofSize: 12)
+        gestureHintLabel.maximumNumberOfLines = 0
+        gestureHintLabel.isHidden = true
+
         feedbackLabel.textColor = .secondaryLabelColor
         feedbackLabel.font = .systemFont(ofSize: 12)
         feedbackLabel.maximumNumberOfLines = 3
@@ -183,6 +196,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             makeRow(label: loginItemLabel, control: loginItemControls),
             makeRow(label: gestureLabel, control: gestureSwitch),
             makeRow(label: gestureFingerCountLabel, control: gestureFingerCountPopup),
+            gestureHintLabel,
             feedbackLabel,
         ])
         stack.orientation = .vertical
@@ -194,6 +208,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         languagePopup.widthAnchor.constraint(equalToConstant: 230).isActive = true
         orderPopup.widthAnchor.constraint(equalToConstant: 230).isActive = true
         gestureFingerCountPopup.widthAnchor.constraint(equalToConstant: 230).isActive = true
+        gestureHintLabel.widthAnchor.constraint(equalToConstant: 490).isActive = true
         feedbackLabel.widthAnchor.constraint(equalToConstant: 490).isActive = true
 
         NSLayoutConstraint.activate([
@@ -370,6 +385,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard let rawValue = sender.selectedItem?.representedObject as? Int,
               let fingerCount = GestureFingerCount(rawValue: rawValue) else { return }
         preferences.gestureFingerCount = fingerCount
+        refreshGestureHint()
         transientFeedback = nil
         refreshFeedback()
     }
