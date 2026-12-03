@@ -34,6 +34,7 @@
 "settings.gesture-finger-count" = "手指数";
 "settings.gesture-finger-count.three" = "三指";
 "settings.gesture-finger-count.four" = "四指";
+"settings.gesture-finger-count.spotlight-hint" = "四指捏合可能与系统的“Spotlight App 搜索”手势冲突。如有冲突，请手动关闭：系统设置 › 触控板 › 更多手势 › App（捏拢拇指和其他三指）。";
 "settings.error.generic" = "无法应用该设置：%@";
 "status.accessibility" = "Lunchpad";
 "settings.application-order.manual" = "手动";

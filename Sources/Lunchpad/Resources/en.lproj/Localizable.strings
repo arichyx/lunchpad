@@ -34,6 +34,7 @@
 "settings.gesture-finger-count" = "Gesture Fingers";
 "settings.gesture-finger-count.three" = "Three Fingers";
 "settings.gesture-finger-count.four" = "Four Fingers";
+"settings.gesture-finger-count.spotlight-hint" = "Four-finger pinch may conflict with the system's Spotlight Apps gesture. If it does, turn that gesture off manually: System Settings › Trackpad › More Gestures › App (Pinch with thumb and three fingers).";
 "settings.error.generic" = "The setting could not be applied: %@";
 "status.accessibility" = "Lunchpad";
 "settings.application-order.manual" = "Manual";
