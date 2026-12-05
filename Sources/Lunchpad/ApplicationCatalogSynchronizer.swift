@@ -26,8 +26,13 @@ final class ApplicationCatalogSynchronizer: @unchecked Sendable {
     private var scheduledQuietScan: DispatchWorkItem?
     private var scheduledStabilityScan: DispatchWorkItem?
     private var lastCatalogSignature: [String]?
+    /// Bundle paths named by events since the last refresh.
     private var pendingIconInvalidationPaths = Set<String>()
+    /// Set after lost events; the next refresh reloads every icon.
     private var shouldInvalidateAllIcons = false
+    /// The bundle fingerprints at the last refresh, against which the next stable snapshot is
+    /// compared to find exactly which bundles were added, removed, or replaced.
+    private var lastStableSnapshot: [ApplicationBundleFingerprint]?
     private var isRunning = false
 
     init(
@@ -82,6 +87,11 @@ final class ApplicationCatalogSynchronizer: @unchecked Sendable {
     /// Initial loading uses the same serial queue to avoid concurrent SQLite reconciliation.
     func loadInitialCatalog() -> InitialCatalogLoad {
         queue.sync {
+            // Record the icon-diff baseline right after this load, off the caller's thread.
+            queue.async { [weak self] in
+                guard let self, self.lastStableSnapshot == nil else { return }
+                self.lastStableSnapshot = self.scanner.captureStabilitySnapshot()
+            }
             do {
                 let items = try loadCatalog()
                 lastCatalogSignature = catalogSignature(items)
@@ -103,11 +113,11 @@ final class ApplicationCatalogSynchronizer: @unchecked Sendable {
     private func receive(_ batch: ApplicationDirectoryChangeBatch) {
         guard batch.containsRealChanges else { return }
 
+        // Directory-level events (an atomic replace or a removal often reports only the parent
+        // folder) name no bundle; the fingerprint diff at refresh time finds those bundles.
         let changedBundlePaths = Set(batch.events.compactMap {
             applicationBundlePath(containing: $0.path)
         })
-        let requiresAllIconInvalidation = batch.requiresFullRescan
-            || changedBundlePaths.isEmpty
 
         eventGenerationLock.lock()
         observedEventGeneration &+= 1
@@ -116,12 +126,10 @@ final class ApplicationCatalogSynchronizer: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self, self.isRunning else { return }
-            if requiresAllIconInvalidation {
+            if batch.requiresFullRescan {
                 self.shouldInvalidateAllIcons = true
-                self.pendingIconInvalidationPaths.removeAll(keepingCapacity: true)
-            } else if !self.shouldInvalidateAllIcons {
-                self.pendingIconInvalidationPaths.formUnion(changedBundlePaths)
             }
+            self.pendingIconInvalidationPaths.formUnion(changedBundlePaths)
             if batch.requiresFullRescan {
                 Log.catalog.notice(
                     "Application directory events lost or root changed; performing recovery full scan"
@@ -187,9 +195,20 @@ final class ApplicationCatalogSynchronizer: @unchecked Sendable {
             let signature = catalogSignature(items)
             let catalogChanged = signature != lastCatalogSignature
             lastCatalogSignature = signature
-            let invalidatedIconPaths: Set<String>? = shouldInvalidateAllIcons
-                ? nil
-                : pendingIconInvalidationPaths
+            let invalidatedIconPaths: Set<String>?
+            if shouldInvalidateAllIcons {
+                invalidatedIconPaths = nil
+            } else if let previousSnapshot = lastStableSnapshot {
+                invalidatedIconPaths = Self.changedBundlePaths(
+                    from: previousSnapshot,
+                    to: secondSnapshot
+                ).union(pendingIconInvalidationPaths)
+            } else {
+                invalidatedIconPaths = pendingIconInvalidationPaths.isEmpty
+                    ? nil
+                    : pendingIconInvalidationPaths
+            }
+            lastStableSnapshot = secondSnapshot
             shouldInvalidateAllIcons = false
             pendingIconInvalidationPaths.removeAll(keepingCapacity: true)
             DispatchQueue.main.async { [weak self] in
@@ -200,6 +219,33 @@ final class ApplicationCatalogSynchronizer: @unchecked Sendable {
             // and retry after the next directory event.
             Log.catalog.error("Failed to update application catalog: \(error)")
         }
+    }
+
+    /// Bundle paths whose fingerprint differs between two stability snapshots, including bundles
+    /// that appeared or disappeared. Icons are cached under resolved bundle paths, so each path is
+    /// also reported resolved.
+    static func changedBundlePaths(
+        from previous: [ApplicationBundleFingerprint],
+        to current: [ApplicationBundleFingerprint]
+    ) -> Set<String> {
+        let previousByPath = Dictionary(
+            previous.map { ($0.appPath, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let currentByPath = Dictionary(
+            current.map { ($0.appPath, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var changed = Set<String>()
+        for (path, fingerprint) in currentByPath where previousByPath[path] != fingerprint {
+            changed.insert(path)
+        }
+        for path in previousByPath.keys where currentByPath[path] == nil {
+            changed.insert(path)
+        }
+        return changed.union(changed.map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+        })
     }
 
     private func loadCatalog() throws -> [LunchpadItem] {

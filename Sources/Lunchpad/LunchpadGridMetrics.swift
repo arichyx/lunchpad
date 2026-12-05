@@ -20,6 +20,8 @@ struct LunchpadGridMetrics: Equatable {
 
     static let searchHeight: CGFloat = 28
     static let pageIndicatorHeight: CGFloat = 22
+    /// An open folder's title sits between the search field and the grid.
+    static let folderTitleHeight: CGFloat = 28
 
     static let standardHorizontalPadding: CGFloat = 128
     static let minimumHorizontalPadding: CGFloat = 24
@@ -28,21 +30,36 @@ struct LunchpadGridMetrics: Equatable {
     private struct VerticalSpacing {
         let top: CGFloat
         let searchToGrid: CGFloat
+        /// With a folder open, the title row splits the search-to-grid gap. The gap below the title
+        /// is the larger one so the title reads as the heading of the grid, not as part of the
+        /// search field.
+        let searchToFolderTitle: CGFloat
+        let folderTitleToGrid: CGFloat
         let gridToPage: CGFloat
         let minimumBottom: CGFloat
 
-        var total: CGFloat { top + searchToGrid + gridToPage + minimumBottom }
+        func searchToGridTotal(reservesFolderTitle: Bool) -> CGFloat {
+            reservesFolderTitle ? searchToFolderTitle + folderTitleToGrid : searchToGrid
+        }
+
+        func total(reservesFolderTitle: Bool) -> CGFloat {
+            top + searchToGridTotal(reservesFolderTitle: reservesFolderTitle) + gridToPage + minimumBottom
+        }
     }
 
     private static let standardSpacing = VerticalSpacing(
         top: 30,
         searchToGrid: 36,
+        searchToFolderTitle: 20,
+        folderTitleToGrid: 24,
         gridToPage: 34,
         minimumBottom: 40
     )
     private static let compactSpacing = VerticalSpacing(
         top: 12,
         searchToGrid: 16,
+        searchToFolderTitle: 10,
+        folderTitleToGrid: 14,
         gridToPage: 12,
         minimumBottom: 16
     )
@@ -52,6 +69,8 @@ struct LunchpadGridMetrics: Equatable {
     let horizontalPadding: CGFloat
     let topPadding: CGFloat
     let searchToGridSpacing: CGFloat
+    let searchToFolderTitleSpacing: CGFloat
+    let folderTitleToGridSpacing: CGFloat
     let gridToPageSpacing: CGFloat
     let bottomPadding: CGFloat
 
@@ -60,6 +79,8 @@ struct LunchpadGridMetrics: Equatable {
         horizontalPadding: standardHorizontalPadding,
         topPadding: standardSpacing.top,
         searchToGridSpacing: standardSpacing.searchToGrid,
+        searchToFolderTitleSpacing: standardSpacing.searchToFolderTitle,
+        folderTitleToGridSpacing: standardSpacing.folderTitleToGrid,
         gridToPageSpacing: standardSpacing.gridToPage,
         bottomPadding: desiredBottomPadding
     )
@@ -83,10 +104,13 @@ struct LunchpadGridMetrics: Equatable {
     ///     metrics.
     ///   - availableHeight: The interaction window height.
     ///   - insets: Menu bar, notch, and Dock insets inside that window.
+    ///   - reservesFolderTitle: Whether an open folder's title row sits between the search field
+    ///     and the grid.
     static func fitting(
         availableWidth: CGFloat?,
         availableHeight: CGFloat,
-        insets: NSEdgeInsets
+        insets: NSEdgeInsets,
+        reservesFolderTitle: Bool = false
     ) -> LunchpadGridMetrics {
         let baseGridWidth = CGFloat(columns) * baseItemSize.width
         let baseGridHeight = CGFloat(rows) * baseItemSize.height
@@ -106,15 +130,18 @@ struct LunchpadGridMetrics: Equatable {
         }
 
         let chrome = searchHeight + pageIndicatorHeight
+            + (reservesFolderTitle ? folderTitleHeight : 0)
+        let compactTotal = compactSpacing.total(reservesFolderTitle: reservesFolderTitle)
+        let standardTotal = standardSpacing.total(reservesFolderTitle: reservesFolderTitle)
         let budget = availableHeight - insets.top - insets.bottom
-        let verticalScale = min(1, (budget - chrome - compactSpacing.total) / baseGridHeight)
+        let verticalScale = min(1, (budget - chrome - compactTotal) / baseGridHeight)
         let scale = max(minimumScale, min(1, horizontalScale, verticalScale))
 
         // Spend whatever height the grid leaves on spacing, between the compact and standard sets.
         let remaining = budget - chrome - baseGridHeight * scale
         let progress = min(
             1,
-            max(0, (remaining - compactSpacing.total) / (standardSpacing.total - compactSpacing.total))
+            max(0, (remaining - compactTotal) / (standardTotal - compactTotal))
         )
         func interpolate(_ keyPath: KeyPath<VerticalSpacing, CGFloat>) -> CGFloat {
             compactSpacing[keyPath: keyPath]
@@ -122,12 +149,17 @@ struct LunchpadGridMetrics: Equatable {
         }
         let topPadding = interpolate(\.top)
         let searchToGridSpacing = interpolate(\.searchToGrid)
+        let searchToFolderTitleSpacing = interpolate(\.searchToFolderTitle)
+        let folderTitleToGridSpacing = interpolate(\.folderTitleToGrid)
         let gridToPageSpacing = interpolate(\.gridToPage)
+        let searchToGridTotal = reservesFolderTitle
+            ? searchToFolderTitleSpacing + folderTitleToGridSpacing
+            : searchToGridSpacing
         let bottomPadding = min(
             desiredBottomPadding,
             max(
                 interpolate(\.minimumBottom),
-                remaining - topPadding - searchToGridSpacing - gridToPageSpacing
+                remaining - topPadding - searchToGridTotal - gridToPageSpacing
             )
         )
 
@@ -136,6 +168,8 @@ struct LunchpadGridMetrics: Equatable {
             horizontalPadding: horizontalPadding,
             topPadding: topPadding,
             searchToGridSpacing: searchToGridSpacing,
+            searchToFolderTitleSpacing: searchToFolderTitleSpacing,
+            folderTitleToGridSpacing: folderTitleToGridSpacing,
             gridToPageSpacing: gridToPageSpacing,
             bottomPadding: bottomPadding
         )

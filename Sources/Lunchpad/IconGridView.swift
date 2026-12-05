@@ -60,11 +60,26 @@ final class IconGridView: NSView {
     /// diagnostics and deterministic interaction tests.
     private(set) var lastPageTransition: CATransition?
     private var pressedOnOuterBackground = false
+    /// The trimmed query most recently applied, used to crossfade only when search starts or ends.
+    private var lastAppliedQuery = ""
+    /// The display geometry most recently supplied by the window; nil until the first call.
+    private var screenLayout: (insets: NSEdgeInsets, availableHeight: CGFloat, availableWidth: CGFloat?)?
+    /// Bumped whenever the grid's contents, the dragged item, or its geometry change, so prebuilt
+    /// pager snapshots can tell they are stale.
+    private var contentGeneration = 0
+    /// The newest background catalog refresh received while an interaction was in flight.
+    private var pendingBackgroundUpdate: PendingUpdate?
+    /// Invalidates scheduled pager prewarms that a later reload or interaction superseded.
+    private var pagerPrewarmGeneration = 0
     /// Page-local index of the keyboard-active item, or `nil` when nothing is active.
     /// Cleared before every content-changing reload so no stale highlight survives a transition.
     private var activeIndex: Int?
     private var searchTopConstraint: NSLayoutConstraint!
+    /// Grid top at the root level, directly below the search field.
     private var searchToGridConstraint: NSLayoutConstraint!
+    /// Grid top while a folder is open, below the folder title that sits under the search field.
+    private var searchToTitleConstraint: NSLayoutConstraint!
+    private var titleToGridConstraint: NSLayoutConstraint!
     private var gridToPageConstraint: NSLayoutConstraint!
     private var collectionLeadingConstraint: NSLayoutConstraint!
     private var collectionTrailingConstraint: NSLayoutConstraint!
@@ -114,8 +129,30 @@ final class IconGridView: NSView {
     /// (diagnostics and tests).
     var swipePagerTranslation: CGFloat { swipePager.translation }
 
-    /// Whether a released swipe is still animating to its destination (diagnostics and tests).
+    /// Whether a released swipe or page transition is still animating to its destination
+    /// (diagnostics and tests).
     var isSwipeSettling: Bool { swipePager.isSettling }
+
+    /// Whether pager snapshots are built, visible or not (diagnostics and tests).
+    var hasPrebuiltSwipePages: Bool { swipePager.hasBuiltPages }
+
+    /// The settle curve most recently used by the pager (diagnostics and tests).
+    var lastSwipeSettleAnimation: GridSettleAnimation? { swipePager.lastSettleAnimation }
+
+    /// The identifier of the open folder, or nil at the root level (diagnostics and tests).
+    var openFolderIdentifier: String? { currentFolder?.identifier }
+
+    /// Whether a background catalog refresh is waiting for an interaction to end (diagnostics and
+    /// tests).
+    var hasPendingBackgroundUpdate: Bool { pendingBackgroundUpdate != nil }
+
+    /// A background refresh held back until the current interaction ends.
+    private struct PendingUpdate {
+        var items: [LunchpadItem]
+        var animated: Bool
+        /// Paths whose icons must be refreshed; nil refreshes every icon.
+        var invalidatedIconPaths: Set<String>?
+    }
 
     init(
         items: [LunchpadItem],
@@ -171,6 +208,13 @@ final class IconGridView: NSView {
         if shouldHandleClick {
             handleBackgroundClick()
         }
+        scheduleDeferredUpdateFlush()
+    }
+
+    /// Called by LunchpadWindow after every mouse-up, wherever it landed, so a background refresh
+    /// held back for the press can be applied.
+    func pointerSequenceDidEnd() {
+        scheduleDeferredUpdateFlush()
     }
 
     /// Called by LunchpadWindow before hit-testing a new press. If the previous swipe is still
@@ -231,12 +275,9 @@ final class IconGridView: NSView {
 
     /// The root-level page to persist when the launcher is hidden.
     var rootPageForPersistence: Int {
-        let searchActive = !searchField.stringValue
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty
-        return RootPageSelection.rootPageToSave(
+        RootPageSelection.rootPageToSave(
             folderOpen: currentFolder != nil,
-            searchActive: searchActive,
+            searchActive: currentSearchQueryIsNonEmpty,
             currentPage: currentPage,
             rootPageBeforeEnteringFolder: rootPageBeforeEnteringFolder
         )
@@ -250,72 +291,243 @@ final class IconGridView: NSView {
 
     func prepareForPresentation(restoredRootPage: Int) {
         cancelActiveDrag()
+        cancelSwipePaging()
+        // Nothing is in flight while hidden; apply a refresh that an interaction held back.
+        if let pending = pendingBackgroundUpdate {
+            pendingBackgroundUpdate = nil
+            updateItems(
+                pending.items,
+                animated: false,
+                invalidatedIconPaths: pending.invalidatedIconPaths
+            )
+        }
         folderTitleLabel.cancelEditing()
         folderTitleLabel.isRenamable = false
         currentFolder = nil
         rootPageBeforeEnteringFolder = 0
         searchField.stringValue = ""
-        searchField.isHidden = false
-        folderTitleLabel.isHidden = true
+        lastAppliedQuery = ""
         filteredItems = allItems
+        applyFolderLayout()
+        updateSearchPlaceholder()
         currentPage = max(0, restoredRootPage)
         reloadPage(animated: false)
     }
 
-    /// Applies a background scan while preserving search, folder, and page context when possible.
+    /// Gives the search field keyboard focus unless a folder title is being renamed.
+    func focusSearchField() {
+        guard !folderTitleLabel.isEditingName else { return }
+        searchField.focus()
+    }
+
+    /// Delivers a printable keystroke to the search field when it has lost keyboard focus, so
+    /// typing always searches. Returns false for keystrokes the search field should not receive.
+    @discardableResult
+    func routeTypingToSearch(_ event: NSEvent) -> Bool {
+        guard Self.isSearchTyping(event),
+              !folderTitleLabel.isEditingName,
+              !searchField.hasKeyboardFocus else {
+            return false
+        }
+        searchField.deliverTyping(event)
+        return true
+    }
+
+    /// Printable text without Command or Control. Arrows and function keys use the Unicode
+    /// private-use range and are excluded along with control characters such as Return and Delete.
+    static func isSearchTyping(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.isDisjoint(with: [.command, .control]),
+              let characters = event.characters,
+              !characters.isEmpty else {
+            return false
+        }
+        return characters.unicodeScalars.allSatisfy { scalar in
+            !CharacterSet.controlCharacters.contains(scalar)
+                && !(0xF700...0xF8FF).contains(scalar.value)
+        }
+    }
+
+    /// Escape clears a query first, then leaves an open folder. False tells the window to close.
+    @discardableResult
+    func handleEscape() -> Bool {
+        if !searchField.stringValue.isEmpty {
+            searchField.stringValue = ""
+            applySearch(query: "")
+            return true
+        }
+        return dismissOpenFolder()
+    }
+
+    /// Applies a catalog while preserving search, folder, and page context when possible.
+    ///
+    /// - Parameter deferWhileInteracting: Set for background refreshes. While a press, drag, swipe,
+    ///   or page transition is in flight, the newest such refresh is held back and applied once the
+    ///   interaction ends; a refresh that presents the same catalog only refreshes icons in place.
+    ///   User edits leave it unset: they apply immediately and absorb a pending refresh's icons.
     func updateItems(
         _ items: [LunchpadItem],
         animated: Bool,
-        invalidatedIconPaths: Set<String>?
+        invalidatedIconPaths: Set<String>?,
+        deferWhileInteracting: Bool = false
     ) {
-        cancelActiveDrag()
-        if let invalidatedIconPaths {
-            AppIconCache.shared.invalidate(paths: invalidatedIconPaths)
-        } else {
-            AppIconCache.shared.invalidateAll()
+        if deferWhileInteracting, isInteractionInFlight {
+            pendingBackgroundUpdate = PendingUpdate(
+                items: items,
+                animated: animated || (pendingBackgroundUpdate?.animated ?? false),
+                invalidatedIconPaths: Self.mergedIconPaths(
+                    pendingBackgroundUpdate.map(\.invalidatedIconPaths) ?? [],
+                    invalidatedIconPaths
+                )
+            )
+            return
         }
+        var iconPaths = invalidatedIconPaths
+        if let pending = pendingBackgroundUpdate {
+            pendingBackgroundUpdate = nil
+            iconPaths = Self.mergedIconPaths(pending.invalidatedIconPaths, iconPaths)
+        }
+
+        if deferWhileInteracting,
+           Self.presentationSignature(items) == Self.presentationSignature(allItems) {
+            // Nothing presented changes: keep the page, the keyboard-active item, and any gesture.
+            allItems = items
+            allApps = items.flatMap(\.apps)
+            if let openFolder = currentFolder {
+                currentFolder = rootFolder(identifier: openFolder.identifier) ?? openFolder
+            }
+            filteredItems = visibleContents(for: currentQuery)
+            refreshIcons(paths: iconPaths)
+            return
+        }
+
+        cancelActiveDrag()
         allItems = items
         allApps = items.flatMap(\.apps)
 
         if let openFolder = currentFolder {
-            let refreshedFolder = items.compactMap { item -> AppFolder? in
-                guard case .folder(let folder) = item,
-                      folder.identifier == openFolder.identifier else {
-                    return nil
-                }
-                return folder
-            }.first
-
-            if let refreshedFolder {
+            if let refreshedFolder = rootFolder(identifier: openFolder.identifier) {
                 currentFolder = refreshedFolder
-                filteredItems = refreshedFolder.apps.map(LunchpadItem.app)
                 if !folderTitleLabel.isEditingName {
                     folderTitleLabel.stringValue = refreshedFolder.name
                 }
+                updateSearchPlaceholder()
             } else {
                 // Return to the root if the folder disappears; its applications remain on disk.
                 folderTitleLabel.cancelEditing()
                 folderTitleLabel.isRenamable = false
                 currentFolder = nil
-                filteredItems = allItems
+                searchField.stringValue = ""
+                lastAppliedQuery = ""
                 currentPage = rootPageBeforeEnteringFolder
-                folderTitleLabel.isHidden = true
-                searchField.isHidden = false
+                applyFolderLayout()
+                updateSearchPlaceholder()
             }
-        } else {
-            let query = searchField.stringValue.trimmingCharacters(
-                in: .whitespacesAndNewlines
-            )
-            filteredItems = query.isEmpty
-                ? allItems
-                : allApps
-                    .filter { $0.matchesSearchQuery(query) }
-                    .map(LunchpadItem.app)
         }
+        filteredItems = visibleContents(for: currentQuery)
 
         currentPage = min(currentPage, pageCount - 1)
         reloadPage(animated: animated)
+        refreshIcons(paths: iconPaths)
         AppIconCache.shared.prewarm(allApps)
+    }
+
+    /// Union of two icon-path sets where nil means every icon.
+    private static func mergedIconPaths(_ lhs: Set<String>?, _ rhs: Set<String>?) -> Set<String>? {
+        guard let lhs, let rhs else { return nil }
+        return lhs.union(rhs)
+    }
+
+    /// Everything a refresh could change on screen or in search results: identities, names,
+    /// paths, folder membership, and search aliases. Dates only affect ordering, which the
+    /// presented order already reflects.
+    static func presentationSignature(_ items: [LunchpadItem]) -> [String] {
+        func appSignature(_ app: AppItem) -> String {
+            "\(app.identifier)\u{0}\(app.name)\u{0}\(app.url.path)\u{0}"
+                + app.searchAliases.joined(separator: "\u{1}")
+        }
+        return items.flatMap { item -> [String] in
+            switch item {
+            case .app(let app):
+                return ["a\u{0}" + appSignature(app)]
+            case .folder(let folder):
+                return ["f\u{0}\(folder.identifier)\u{0}\(folder.name)\u{0}\(folder.isSystem)"]
+                    + folder.apps.map { "m\u{0}" + appSignature($0) }
+            }
+        }
+    }
+
+    /// Whether a press, arrangement drag, swipe, or page animation is in flight. A content reload
+    /// would cancel it, so background refreshes wait.
+    private var isInteractionInFlight: Bool {
+        draggedContainerIndex != nil
+            || pressedOnOuterBackground
+            || collectionView.isPointerDown
+            || swipeTracker.isActive
+            || collectionView.isSwipeTracking
+            || swipePager.isActive
+            || swipePager.isSettling
+    }
+
+    private func scheduleDeferredUpdateFlush() {
+        guard pendingBackgroundUpdate != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.flushDeferredUpdateIfIdle()
+        }
+    }
+
+    private func flushDeferredUpdateIfIdle() {
+        guard let pending = pendingBackgroundUpdate, !isInteractionInFlight else { return }
+        pendingBackgroundUpdate = nil
+        updateItems(
+            pending.items,
+            animated: pending.animated && (window?.isVisible ?? false),
+            invalidatedIconPaths: pending.invalidatedIconPaths,
+            deferWhileInteracting: true
+        )
+    }
+
+    /// Reloads the given icons off the main thread, keeping the previous images on screen until
+    /// the replacements are ready; nil refreshes every presented application's icon.
+    private func refreshIcons(paths: Set<String>?) {
+        let presentURLs = allApps.map(\.url)
+        let urls: [URL]
+        if let paths {
+            guard !paths.isEmpty else { return }
+            urls = presentURLs.filter { paths.contains($0.path) }
+            // Icons of applications that are gone are never shown again; drop them.
+            AppIconCache.shared.invalidate(paths: paths.subtracting(presentURLs.map(\.path)))
+        } else {
+            urls = presentURLs
+        }
+        guard !urls.isEmpty else { return }
+        AppIconCache.shared.refresh(urls: urls) { [weak self] refreshedPaths in
+            self?.applyRefreshedIcons(refreshedPaths)
+        }
+    }
+
+    private func applyRefreshedIcons(_ paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        for case let cell as AppIconCell in collectionView.visibleItems() {
+            cell.refreshIcons(changedPaths: paths)
+        }
+        // Snapshots copied the previous images; rebuild them while idle.
+        swipePager.invalidateSnapshots()
+        schedulePagerPrewarm()
+    }
+
+    /// The current level's items for a trimmed query: the root level or the open folder,
+    /// filtered to matching applications when the query is nonempty.
+    private func visibleContents(for query: String) -> [LunchpadItem] {
+        if let folder = currentFolder {
+            let apps = query.isEmpty
+                ? folder.apps
+                : folder.apps.filter { $0.matchesSearchQuery(query) }
+            return apps.map(LunchpadItem.app)
+        }
+        return query.isEmpty
+            ? allItems
+            : allApps.filter { $0.matchesSearchQuery(query) }.map(LunchpadItem.app)
     }
 
     /// Escape exits the current folder first. False tells the window to close Lunchpad.
@@ -327,10 +539,12 @@ final class IconGridView: NSView {
     }
 
     func showPreviousPage() {
+        finishSwipeSettleImmediately()
         showPage(currentPage - 1)
     }
 
     func showNextPage() {
+        finishSwipeSettleImmediately()
         showPage(currentPage + 1)
     }
 
@@ -396,9 +610,14 @@ final class IconGridView: NSView {
         return launchFirstSearchResult()
     }
 
-    /// The trimmed search field contents, used by entry-decision and activation priority rules.
+    /// The trimmed search field contents.
+    private var currentQuery: String {
+        searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether the trimmed query is nonempty, used by entry-decision and activation priority rules.
     private var currentSearchQueryIsNonEmpty: Bool {
-        !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !currentQuery.isEmpty
     }
 
     /// Fits the grid to the presenting display.
@@ -410,13 +629,25 @@ final class IconGridView: NSView {
         availableHeight: CGFloat,
         availableWidth: CGFloat? = nil
     ) {
+        screenLayout = (insets, availableHeight, availableWidth)
+        applyScreenLayout()
+    }
+
+    /// Recomputes metrics and spacing for the stored display geometry and the current level: an
+    /// open folder reserves a title row between the search field and the grid.
+    private func applyScreenLayout() {
+        guard let screenLayout else { return }
+        let insets = screenLayout.insets
         let fitted = LunchpadGridMetrics.fitting(
-            availableWidth: availableWidth,
-            availableHeight: availableHeight,
-            insets: insets
+            availableWidth: screenLayout.availableWidth,
+            availableHeight: screenLayout.availableHeight,
+            insets: insets,
+            reservesFolderTitle: currentFolder != nil
         )
         searchTopConstraint.constant = insets.top + fitted.topPadding
         searchToGridConstraint.constant = fitted.searchToGridSpacing
+        searchToTitleConstraint.constant = fitted.searchToFolderTitleSpacing
+        titleToGridConstraint.constant = fitted.folderTitleToGridSpacing
         gridToPageConstraint.constant = -fitted.gridToPageSpacing
         collectionLeadingConstraint.constant = fitted.horizontalPadding + insets.left
         collectionTrailingConstraint.constant = -(fitted.horizontalPadding + insets.right)
@@ -430,11 +661,39 @@ final class IconGridView: NSView {
                 cell.apply(fitted)
             }
         }
+        contentGeneration &+= 1
         needsLayout = true
+    }
+
+    /// Shows the folder title row below the search field while a folder is open and refits the
+    /// grid for the space it takes.
+    private func applyFolderLayout() {
+        let folderOpen = currentFolder != nil
+        folderTitleLabel.isHidden = !folderOpen
+        if folderOpen {
+            searchToGridConstraint.isActive = false
+            titleToGridConstraint.isActive = true
+        } else {
+            titleToGridConstraint.isActive = false
+            searchToGridConstraint.isActive = true
+        }
+        applyScreenLayout()
+        layoutSubtreeIfNeeded()
+    }
+
+    private func updateSearchPlaceholder() {
+        if let currentFolder {
+            searchField.setPlaceholder(
+                localizer.formatted("search.folder.placeholder", currentFolder.name)
+            )
+        } else {
+            searchField.setPlaceholder(localizer.string("search.placeholder"))
+        }
     }
 
     func refreshLocalizedContent() {
         searchField.refreshLocalizedContent(localizer)
+        updateSearchPlaceholder()
         emptyLabel.stringValue = localizer.string("search.empty")
     }
 
@@ -470,6 +729,14 @@ final class IconGridView: NSView {
             equalTo: searchField.bottomAnchor,
             constant: metrics.searchToGridSpacing
         )
+        searchToTitleConstraint = folderTitleLabel.topAnchor.constraint(
+            equalTo: searchField.bottomAnchor,
+            constant: metrics.searchToFolderTitleSpacing
+        )
+        titleToGridConstraint = collectionView.topAnchor.constraint(
+            equalTo: folderTitleLabel.bottomAnchor,
+            constant: metrics.folderTitleToGridSpacing
+        )
         gridToPageConstraint = collectionView.bottomAnchor.constraint(
             equalTo: pageIndicator.topAnchor,
             constant: -metrics.gridToPageSpacing
@@ -495,9 +762,11 @@ final class IconGridView: NSView {
                 equalToConstant: LunchpadGridMetrics.searchHeight
             ),
 
-            folderTitleLabel.topAnchor.constraint(equalTo: searchField.topAnchor),
+            searchToTitleConstraint,
             folderTitleLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            folderTitleLabel.heightAnchor.constraint(equalTo: searchField.heightAnchor),
+            folderTitleLabel.heightAnchor.constraint(
+                equalToConstant: LunchpadGridMetrics.folderTitleHeight
+            ),
             folderTitleLabel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.6),
 
             searchToGridConstraint,
@@ -521,8 +790,9 @@ final class IconGridView: NSView {
         searchField.onTextChange = { [weak self] query in
             self?.applySearch(query: query)
         }
+        // An empty query's cancel command leaves an open folder before it closes Lunchpad.
         searchField.onCancel = { [weak self] in
-            self?.onBackgroundClick?()
+            self?.handleBackgroundClick()
         }
         searchField.onNavigateDirection = { [weak self] direction, caretAtEnd in
             self?.handleNavigationCommand(direction, caretAtEndOfText: caretAtEnd) ?? false
@@ -539,6 +809,9 @@ final class IconGridView: NSView {
         folderTitleLabel.onRename = { [weak self] name in
             guard let self, let folder = self.currentFolder else { return }
             self.onFolderRename?(folder.identifier, name)
+        }
+        folderTitleLabel.onFinishEditing = { [weak self] in
+            self?.focusSearchField()
         }
     }
 
@@ -587,6 +860,9 @@ final class IconGridView: NSView {
         collectionView.onSwipeEnded = { [weak self] translation, velocity in
             self?.handleSwipeEnded(translation: translation, velocity: velocity)
         }
+        collectionView.onPointerReleased = { [weak self] in
+            self?.scheduleDeferredUpdateFlush()
+        }
         collectionView.register(AppIconCell.self, forItemWithIdentifier: AppIconCell.identifier)
         collectionView.translatesAutoresizingMaskIntoConstraints = false
     }
@@ -608,18 +884,34 @@ final class IconGridView: NSView {
     private func showPage(_ page: Int, animated: Bool = true) {
         let target = min(max(page, 0), pageCount - 1)
         guard target != currentPage else { return }
-        let direction = target > currentPage ? 1 : -1
+        let origin = currentPage
+        let direction = target > origin ? 1 : -1
+        // Every animated turn slides full-width pages like a swipe. The pager first covers the
+        // grid with the current page, then the collection view switches to the destination behind
+        // it, so clicks and drops during the motion already resolve against the new page. The
+        // floating drag snapshot is a later subview and stays above the sliding pages.
+        if animated, swipePager.animateTransition(from: origin, to: target, commit: {
+            currentPage = target
+            reloadPage(animated: false, keepsPagerTransition: true)
+        }) {
+            return
+        }
         currentPage = target
-        // The floating drag snapshot is outside the collection view's layer, so the page can
-        // keep its normal push transition underneath it. `reloadPage` first normalizes every
-        // reused cell, preventing an outgoing preview animation from leaking into the new page.
         // A swipe commit passes `animated: false`: the finger-following pager already moved the
-        // new page into place, so an additional push transition would replay the movement.
+        // new page into place. Without a pager (no geometry yet), fall back to a push transition.
         reloadPage(animated: animated, direction: direction)
     }
 
-    private func reloadPage(animated: Bool, direction: Int = 0) {
-        cancelSwipePaging()
+    /// - Parameter keepsPagerTransition: The pager is sliding to this page and must survive the
+    ///   reload; only the gesture trackers are reset.
+    private func reloadPage(animated: Bool, direction: Int = 0, keepsPagerTransition: Bool = false) {
+        if keepsPagerTransition {
+            swipeTracker.cancel()
+            collectionView.cancelSwipeTracking()
+        } else {
+            cancelSwipePaging()
+        }
+        contentGeneration &+= 1
         swipePagingAllowed = pageCount > 1
         currentPage = min(currentPage, pageCount - 1)
         // A preview moves collection-view item views through the animator. Cancel those layer
@@ -649,17 +941,32 @@ final class IconGridView: NSView {
         CATransaction.commit()
         emptyLabel.isHidden = !filteredItems.isEmpty
         pageIndicator.update(pageCount: pageCount, currentPage: currentPage)
+        schedulePagerPrewarm()
+    }
+
+    /// Prebuilds the swipe pages around the current page once the launcher has been idle briefly,
+    /// so the next swipe or page turn starts without building snapshots.
+    private func schedulePagerPrewarm() {
+        pagerPrewarmGeneration &+= 1
+        let generation = pagerPrewarmGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.pagerPrewarmGeneration == generation else { return }
+            guard let window = self.window, window.isVisible, !self.isInteractionInFlight else {
+                return
+            }
+            self.swipePager.prewarm()
+        }
     }
 
     private func applySearch(query rawQuery: String) {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        filteredItems = query.isEmpty
-            ? allItems
-            : allApps
-                .filter { $0.matchesSearchQuery(query) }
-                .map(LunchpadItem.app)
+        let wasSearching = !lastAppliedQuery.isEmpty
+        lastAppliedQuery = query
+        filteredItems = visibleContents(for: query)
         currentPage = 0
-        reloadPage(animated: true)
+        // Crossfade only when search starts or ends. Replacing one result set with another updates
+        // instantly, so fast typing does not replay a fade on every keystroke.
+        reloadPage(animated: wasSearching == query.isEmpty)
     }
 
     private func launchFirstSearchResult() -> Bool {
@@ -728,14 +1035,16 @@ final class IconGridView: NSView {
     private func enterFolder(_ folder: AppFolder) {
         rootPageBeforeEnteringFolder = currentPage
         currentFolder = folder
-        filteredItems = folder.apps.map(LunchpadItem.app)
+        // The search field stays visible and now searches only this folder.
+        searchField.stringValue = ""
+        lastAppliedQuery = ""
+        filteredItems = visibleContents(for: "")
         currentPage = 0
 
-        searchField.stringValue = ""
-        searchField.isHidden = true
         folderTitleLabel.stringValue = folder.name
         folderTitleLabel.isRenamable = allowsDragArrangement && !folder.isSystem
-        folderTitleLabel.isHidden = false
+        applyFolderLayout()
+        updateSearchPlaceholder()
         reloadPage(animated: true)
     }
 
@@ -745,12 +1054,15 @@ final class IconGridView: NSView {
         folderTitleLabel.commitEditing()
         folderTitleLabel.isRenamable = false
         currentFolder = nil
+        searchField.stringValue = ""
+        lastAppliedQuery = ""
         filteredItems = allItems
         currentPage = min(rootPageBeforeEnteringFolder, pageCount - 1)
 
-        folderTitleLabel.isHidden = true
-        searchField.isHidden = false
+        applyFolderLayout()
+        updateSearchPlaceholder()
         reloadPage(animated: animated)
+        focusSearchField()
     }
 
     // MARK: Folder editing
@@ -860,6 +1172,8 @@ final class IconGridView: NSView {
         dragGeneration += 1
         lastDragPageTurnAt = 0
         draggedContainerIndex = containerIndex
+        // Page snapshots must now omit the dragged item.
+        contentGeneration &+= 1
         clearActiveIndex()
 
         dragOriginCellView = collectionView.item(at: indexPath)?.view
@@ -1059,7 +1373,9 @@ final class IconGridView: NSView {
             container.addSubview(GridItemLabel.make(
                 name: item.name,
                 width: frame.width,
-                originY: 0,
+                top: metrics.iconSide + metrics.labelSpacing,
+                containerHeight: frame.height,
+                flipped: false,
                 metrics: metrics
             ))
         }
@@ -1120,6 +1436,8 @@ final class IconGridView: NSView {
         activePreviewTargetCell = nil
         stickyMergeSlot = nil
         dragFeedbackView.hide()
+        contentGeneration &+= 1
+        scheduleDeferredUpdateFlush()
     }
 
     // MARK: Drop resolution
@@ -1561,12 +1879,17 @@ extension IconGridView: GridSwipePagerHost {
     var swipeCollectionView: LunchpadCollectionView { collectionView }
     var isSwipePagingAllowed: Bool { swipePagingAllowed }
     var swipeMetrics: LunchpadGridMetrics { metrics }
+    var swipeCurrentPage: Int { currentPage }
+    var swipeContentGeneration: Int { contentGeneration }
 
-    func swipePageItems(offset: Int) -> [LunchpadItem] {
-        let start = (currentPage + offset) * Layout.pageCapacity
-        guard start >= 0, start < filteredItems.count else { return [] }
+    func swipeItems(onPage page: Int) -> [LunchpadItem?] {
+        let start = page * Layout.pageCapacity
+        guard page >= 0, start < filteredItems.count else { return [] }
         let end = min(start + Layout.pageCapacity, filteredItems.count)
-        return Array(filteredItems[start..<end])
+        // The floating drag snapshot represents the dragged item; its slot stays empty.
+        return (start..<end).map { index in
+            index == draggedContainerIndex ? nil : filteredItems[index]
+        }
     }
 
     func swipeSlotFrame(at slot: Int) -> NSRect {
@@ -1576,5 +1899,10 @@ extension IconGridView: GridSwipePagerHost {
     func swipePagerDidSettle(onPageOffset offset: Int) {
         // The pager already moved the new page into place; skip the push transition.
         showPage(currentPage + offset, animated: false)
+    }
+
+    func swipePagerDidFinish() {
+        scheduleDeferredUpdateFlush()
+        schedulePagerPrewarm()
     }
 }

@@ -34,4 +34,37 @@ final class ApplicationCatalogSynchronizerTests: XCTestCase {
         XCTAssertTrue(initialCatalog.items.isEmpty)
         XCTAssertFalse(synchronizer.loadInitialCatalog().usesPersistentLayout)
     }
+
+    func testFingerprintDiffReportsOnlyAddedRemovedAndReplacedBundles() {
+        func fingerprint(_ path: String, modified: TimeInterval) -> ApplicationBundleFingerprint {
+            ApplicationBundleFingerprint(
+                appPath: path,
+                appModificationDate: modified,
+                infoPlistModificationDate: modified,
+                infoPlistSize: 100,
+                executablePath: path + "/Contents/MacOS/App",
+                executableModificationDate: modified,
+                executableSize: 1_000
+            )
+        }
+        let previous = [
+            fingerprint("/Applications/Same.app", modified: 1),
+            fingerprint("/Applications/Replaced.app", modified: 1),
+            fingerprint("/Applications/Removed.app", modified: 1),
+        ]
+        let current = [
+            fingerprint("/Applications/Same.app", modified: 1),
+            fingerprint("/Applications/Replaced.app", modified: 2),
+            fingerprint("/Applications/Added.app", modified: 1),
+        ]
+
+        XCTAssertEqual(
+            ApplicationCatalogSynchronizer.changedBundlePaths(from: previous, to: current),
+            ["/Applications/Replaced.app", "/Applications/Removed.app", "/Applications/Added.app"]
+        )
+        XCTAssertEqual(
+            ApplicationCatalogSynchronizer.changedBundlePaths(from: current, to: current),
+            []
+        )
+    }
 }

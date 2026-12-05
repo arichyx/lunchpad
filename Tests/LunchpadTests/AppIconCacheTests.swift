@@ -75,6 +75,40 @@ final class AppIconCacheTests: XCTestCase {
         let center = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2))
         XCTAssertGreaterThan(center.alphaComponent, 0.5)
     }
+
+    @MainActor
+    func testRefreshKeepsThePreviousIconUntilTheReplacementIsReady() async {
+        let url = URL(fileURLWithPath: "/Applications/Updated.app")
+        let releaseRefresh = DispatchSemaphore(value: 0)
+        let loadCount = LoadCounter()
+        let cache = AppIconCache { _ in
+            if loadCount.increment() > 1 {
+                _ = releaseRefresh.wait(timeout: .now() + 2)
+            }
+            return NSImage(size: NSSize(width: 80, height: 80))
+        }
+        let previous = cache.icon(for: url)
+        let refreshed = expectation(description: "refresh completion")
+        var reportedPaths: Set<String> = []
+
+        cache.refresh(urls: [url]) { paths in
+            reportedPaths = paths
+            refreshed.fulfill()
+        }
+
+        XCTAssertTrue(
+            cache.cachedIcon(for: url) === previous,
+            "The previous icon stays available while the replacement loads"
+        )
+        releaseRefresh.signal()
+        await fulfillment(of: [refreshed], timeout: 2)
+
+        XCTAssertEqual(reportedPaths, [url.path])
+        let current = cache.cachedIcon(for: url)
+        XCTAssertNotNil(current)
+        XCTAssertFalse(current === previous)
+        XCTAssertEqual(loadCount.value, 2)
+    }
 }
 
 private final class LoadCounter: @unchecked Sendable {

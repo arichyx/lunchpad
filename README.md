@@ -14,7 +14,8 @@ app with one click. The name is intentional: Lunchpad is to Launchpad what `reqw
 - Native full-screen AppKit interface
 - Configurable three- or four-finger pinch activation and spread-to-dismiss
 - Paged app grid with two-finger horizontal swiping and pointer drag paging
-- Search using localized application names and nonlocalized bundle names
+- Search using localized application names and nonlocalized bundle names, at the top level or
+  inside an open folder
 - Logical folders, including the default Other folder
 - Drag icons to rearrange, drop one app on another to create a folder, or drop it on a folder
   or the folder title to move apps between the root and folders
@@ -77,9 +78,11 @@ Lunchpad starts quietly in the menu bar and does not open the full-screen interf
   opens Lunchpad on the display that contains the pointer.
 - Change pages with a two-finger horizontal swipe, a sideways drag on empty space, a mouse wheel,
   or a page dot. Swipes and drags move the page with your fingers; release past a threshold (or
-  with a quick fling) to turn the page, and release early to snap back. The arrow keys move the
-  keyboard selection within the current page.
-- Type in the search field to find an app.
+  with a quick fling) to turn the page, and release early to snap back. Every page turn slides
+  whole pages across the screen. The arrow keys move the keyboard selection within the current
+  page.
+- Type to find an app; keystrokes always go to the search field. Inside an open folder, the search
+  covers only that folder's apps.
 - Click an app to close Lunchpad immediately and launch it.
 - Click a folder to browse its contents.
 - Drag an icon to rearrange it, drop it onto another app to create a folder, or drop it onto a
@@ -88,7 +91,8 @@ Lunchpad starts quietly in the menu bar and does not open the full-screen interf
 - Click an open folder's title to rename it, or right-click a folder for Rename Folder and Delete
   Folder. Deleting a folder puts its apps back where the folder was; the Other folder cannot be
   renamed or deleted.
-- Press Escape or click empty space to leave a folder or close Lunchpad.
+- Press Escape to clear the search, then to leave a folder, then to close Lunchpad. Clicking empty
+  space leaves a folder or closes Lunchpad.
 - Right-click the menu bar icon for Show, Settings, and Quit actions.
 
 If macOS performs another action for the same four-finger gesture, select Three Fingers in
