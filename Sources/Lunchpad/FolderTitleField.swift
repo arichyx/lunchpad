@@ -15,6 +15,9 @@ final class FolderTitleField: NSTextField, NSTextFieldDelegate {
 
     /// Delivered with the trimmed name when an edit commits a change.
     var onRename: ((String) -> Void)?
+    /// Delivered after every edit ends, committed or abandoned, so the owner can hand keyboard
+    /// focus back to its search field.
+    var onFinishEditing: (() -> Void)?
 
     private var nameBeforeEditing: String?
 
@@ -108,6 +111,7 @@ final class FolderTitleField: NSTextField, NSTextFieldDelegate {
             stringValue = previousName
         }
         invalidateIntrinsicContentSize()
+        onFinishEditing?()
     }
 
     // MARK: NSTextFieldDelegate

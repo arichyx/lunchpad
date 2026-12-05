@@ -126,7 +126,13 @@ final class LunchpadWindow: NSWindow {
     /// Delivered with the identifier of a user folder to delete.
     var onFolderDelete: ((String) -> Void)?
     private(set) var isAnimatingClose = false
+    /// Bumped by every presentation and dismissal; a close completion that no longer matches it
+    /// was interrupted by a newer presentation and must not hide the launcher.
     private var presentationGeneration = 0
+
+    /// Whether the launcher is on screen and not fading out. Activations while it fades out
+    /// present it again.
+    var isPresented: Bool { isVisible && !isAnimatingClose }
     /// The display hosting the current presentation, used to follow display reconfigurations.
     private var presentedDisplayID: CGDirectDisplayID?
     private var menuBarGradientHeightConstraint: NSLayoutConstraint!
@@ -230,10 +236,21 @@ final class LunchpadWindow: NSWindow {
             availablePageCount: gridView.rootPageCount
         )
         gridView.prepareForPresentation(restoredRootPage: restoredRootPage)
+        let interruptsClose = isAnimatingClose
         isAnimatingClose = false
         presentationGeneration &+= 1
         let generation = presentationGeneration
         alphaValue = 1
+        if interruptsClose {
+            // Replace the in-flight fade-out so it cannot keep lowering the alpha being reset.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                backdropWindow.animator().alphaValue = 0
+                menuBarDockCornerWindow.animator().alphaValue = 0
+                menuBarGradientView.animator().alphaValue = 0
+                gridView.animator().alphaValue = 0
+            }
+        }
         backdropWindow.alphaValue = 0
         menuBarDockCornerWindow.alphaValue = 0
         menuBarGradientView.alphaValue = 0
@@ -244,6 +261,8 @@ final class LunchpadWindow: NSWindow {
         }
         makeKeyAndOrderFront(nil)
         rootView.layoutSubtreeIfNeeded()
+        // A previous presentation may have ended with focus on the window or a folder title.
+        gridView.focusSearchField()
 
         // Commit the complete alpha-zero state before starting a fixed-duration fade next turn.
         DispatchQueue.main.async { [weak self] in
@@ -330,15 +349,19 @@ final class LunchpadWindow: NSWindow {
         )
     }
 
+    /// - Parameter isBackgroundRefresh: A filesystem refresh rather than a user edit. It waits
+    ///   for an in-flight drag, swipe, or page animation to end instead of cancelling it.
     func update(
         items: [LunchpadItem],
         catalogChanged: Bool,
-        invalidatedIconPaths: Set<String>?
+        invalidatedIconPaths: Set<String>?,
+        isBackgroundRefresh: Bool = false
     ) {
         gridView.updateItems(
             items,
-            animated: catalogChanged && isVisible && !isAnimatingClose,
-            invalidatedIconPaths: invalidatedIconPaths
+            animated: catalogChanged && isPresented,
+            invalidatedIconPaths: invalidatedIconPaths,
+            deferWhileInteracting: isBackgroundRefresh
         )
     }
 
@@ -352,6 +375,7 @@ final class LunchpadWindow: NSWindow {
         rootPageStore.save(page: gridView.rootPageForPersistence)
         isAnimatingClose = true
         presentationGeneration &+= 1
+        let closeGeneration = presentationGeneration
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.16
@@ -368,7 +392,8 @@ final class LunchpadWindow: NSWindow {
             menuBarGradientView.animator().alphaValue = 0
         } completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                // A presentation that interrupted the fade owns the windows and their alpha now.
+                guard let self, self.presentationGeneration == closeGeneration else { return }
                 self.orderOut(nil)
                 self.backdropWindow.orderOut(nil)
                 self.menuBarDockCornerWindow.orderOut(nil)
@@ -483,10 +508,15 @@ final class LunchpadWindow: NSWindow {
         case .leftMouseDown:
             gridView.prepareForPointerMouseDown()
             super.sendEvent(event)
-        case .leftMouseDragged, .leftMouseUp:
+        case .leftMouseDragged:
             if !gridView.routeActivePointerSwipeEvent(event) {
                 super.sendEvent(event)
             }
+        case .leftMouseUp:
+            if !gridView.routeActivePointerSwipeEvent(event) {
+                super.sendEvent(event)
+            }
+            gridView.pointerSequenceDidEnd()
         case .scrollWheel:
             // Horizontal input pages; vertical input is deliberately discarded so it cannot
             // leak through the full-screen overlay to applications below Lunchpad.
@@ -496,13 +526,14 @@ final class LunchpadWindow: NSWindow {
         }
     }
 
-    // Escape (key code 53) closes the current level or window. Plain arrow keys move the active
-    // grid item within the current page; they no longer page between pages. Return and keypad Enter
-    // activate the active item or the first search result.
+    // Escape (key code 53) clears the query, then leaves an open folder, then closes. Plain arrow
+    // keys move the active grid item within the current page; they no longer page between pages.
+    // Return and keypad Enter activate the active item or the first search result. Printable keys
+    // that reach the window because the search field lost focus are typed into it.
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 53: // Escape
-            if !gridView.dismissOpenFolder() {
+            if !gridView.handleEscape() {
                 close()
             }
         case 123: // Left arrow
@@ -526,7 +557,9 @@ final class LunchpadWindow: NSWindow {
                 super.keyDown(with: event)
             }
         default:
-            super.keyDown(with: event)
+            if !gridView.routeTypingToSearch(event) {
+                super.keyDown(with: event)
+            }
         }
     }
 }

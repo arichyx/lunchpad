@@ -30,6 +30,70 @@ enum GridSwipePolicy {
         let dominant = velocityCommit ? velocity : translation
         return dominant > 0 ? -1 : 1
     }
+
+    /// Shortest and longest settle durations; a full page width takes the longest.
+    static let minimumSettleDuration: TimeInterval = 0.18
+    static let maximumSettleDuration: TimeInterval = 0.30
+
+    /// The settle that carries the pages `distance` points to rest, starting at `velocity` points
+    /// per second toward the destination (0 for a programmatic turn or a paused release).
+    ///
+    /// The duration grows with the distance. The timing curve's initial slope is chosen so the
+    /// pages leave at the release speed instead of jumping to a fixed-curve speed, and its second
+    /// control point ends the motion at rest. A speed away from the destination counts as zero.
+    static func settleAnimation(
+        distance: CGFloat,
+        velocity: CGFloat,
+        pageWidth: CGFloat
+    ) -> GridSettleAnimation {
+        let distance = abs(distance)
+        let width = max(pageWidth, 1)
+        let duration = min(
+            maximumSettleDuration,
+            max(minimumSettleDuration, 0.20 + 0.10 * Double(distance / width))
+        )
+        guard distance >= 1 else {
+            return GridSettleAnimation(duration: duration, c1x: 0.4, c1y: 0, c2x: 0.2, c2y: 1)
+        }
+        // Progress per normalized time at t = 0 is (speed * duration / distance).
+        let slope = max(0, velocity) * CGFloat(duration) / distance
+        let baseX: CGFloat = 0.4
+        if baseX * slope <= 1 {
+            return GridSettleAnimation(
+                duration: duration,
+                c1x: Float(baseX),
+                c1y: Float(baseX * slope),
+                c2x: 0.2,
+                c2y: 1
+            )
+        }
+        return GridSettleAnimation(
+            duration: duration,
+            c1x: Float(1 / slope),
+            c1y: 1,
+            c2x: 0.2,
+            c2y: 1
+        )
+    }
+}
+
+/// Duration and cubic Bézier timing curve for a pager settle; see
+/// `GridSwipePolicy.settleAnimation(distance:velocity:pageWidth:)`.
+struct GridSettleAnimation: Equatable {
+    let duration: TimeInterval
+    let c1x: Float
+    let c1y: Float
+    let c2x: Float
+    let c2y: Float
+
+    /// The curve's initial slope: progress per unit of normalized time at the start.
+    var initialSlope: CGFloat {
+        c1x > 0 ? CGFloat(c1y / c1x) : 0
+    }
+
+    var timingFunction: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: c1x, c1y, c2x, c2y)
+    }
 }
 
 /// Tracks one click-drag swipe gesture and reports finger-following translation plus a smoothed

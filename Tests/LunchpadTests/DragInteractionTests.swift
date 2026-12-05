@@ -386,7 +386,7 @@ final class DragInteractionTests: XCTestCase {
         }
     }
 
-    func testPageTurnDuringDragKeepsPushAnimation() throws {
+    func testPageTurnDuringDragSlidesFullWidthPagesWithoutTheDraggedItem() throws {
         makeGrid(itemCount: 70)
         try XCTSkipUnless(collectionView != nil && collectionView.frame.width > 100)
 
@@ -401,12 +401,95 @@ final class DragInteractionTests: XCTestCase {
 
         grid.showNextPage()
 
-        let transition = try XCTUnwrap(grid.lastPageTransition)
-        XCTAssertEqual(transition.type, .push)
-        XCTAssertEqual(transition.subtype, .fromRight)
+        // The turn slides the same full-width pager a swipe uses instead of a grid-width push.
+        XCTAssertNil(grid.lastPageTransition)
+        XCTAssertTrue(grid.isSwipeSettling)
+        XCTAssertEqual(grid.currentPage, 1, "Drops during the slide must resolve on the new page")
+        let pager = try XCTUnwrap(
+            grid.subviews.compactMap { $0 as? IconGridView.SwipePagerView }.first
+        )
+        XCTAssertEqual(pager.alphaValue, 1)
+        let outgoingPage = try XCTUnwrap(pager.subviews.first?.subviews.first)
+        XCTAssertEqual(
+            outgoingPage.subviews.count,
+            34,
+            "The dragged item travels with the pointer, not with its old page"
+        )
+
         let snapshot = try XCTUnwrap(grid.subviews.last)
         XCTAssertFalse(snapshot.isHidden, "The lifted icon must remain above the page transition")
+        XCTAssertGreaterThan(
+            try XCTUnwrap(grid.subviews.firstIndex(of: snapshot)),
+            try XCTUnwrap(grid.subviews.firstIndex(of: pager)),
+            "The lifted icon must stay above the sliding pages"
+        )
         grid.cancelActiveDrag()
+    }
+
+    func testBackgroundRefreshWaitsForAnActiveDrag() throws {
+        try XCTSkipUnless(collectionView != nil && collectionView.frame.width > 100)
+        let start = try XCTUnwrap(artworkCenter(ofItem: 0))
+        let target = try XCTUnwrap(artworkCenter(ofItem: 3))
+        collectionView.mouseDown(with: try XCTUnwrap(syntheticEvent(.leftMouseDown, at: start)))
+        collectionView.mouseDragged(
+            with: try XCTUnwrap(syntheticEvent(
+                .leftMouseDragged,
+                at: NSPoint(x: start.x + 20, y: start.y)
+            ))
+        )
+
+        let refreshed = (0..<6).map { LunchpadItem.app(app("App\($0)")) }
+        grid.updateItems(
+            refreshed,
+            animated: true,
+            invalidatedIconPaths: [],
+            deferWhileInteracting: true
+        )
+        XCTAssertTrue(grid.hasPendingBackgroundUpdate)
+        XCTAssertEqual(collectionView.numberOfItems(inSection: 0), 5, "The drag keeps its page")
+
+        collectionView.mouseDragged(with: try XCTUnwrap(syntheticEvent(.leftMouseDragged, at: target)))
+        collectionView.mouseUp(with: try XCTUnwrap(syntheticEvent(.leftMouseUp, at: target)))
+        XCTAssertTrue(runUntilCommitCount(1), "The refresh must not cancel the drag")
+
+        // Nothing in this harness answers the commit with a catalog, so the held-back refresh
+        // applies on its own once the drag has finished.
+        pump(0.3)
+        XCTAssertFalse(grid.hasPendingBackgroundUpdate)
+        XCTAssertEqual(collectionView.numberOfItems(inSection: 0), 6)
+    }
+
+    func testUnchangedBackgroundRefreshKeepsThePageAndKeyboardSelection() throws {
+        try XCTSkipUnless(collectionView != nil && collectionView.frame.width > 100)
+        func activeCells() -> [ObjectIdentifier] {
+            collectionView.visibleItems()
+                .compactMap { $0 as? AppIconCell }
+                .filter(\.isKeyboardActive)
+                .map(ObjectIdentifier.init)
+        }
+        XCTAssertTrue(grid.handleNavigationCommand(.right))
+        let active = activeCells()
+        XCTAssertEqual(active.count, 1)
+
+        let sameCatalog = (0..<5).map { LunchpadItem.app(app("App\($0)")) }
+        grid.updateItems(
+            sameCatalog,
+            animated: true,
+            invalidatedIconPaths: ["/System/Applications/Calculator.app"],
+            deferWhileInteracting: true
+        )
+
+        XCTAssertNil(grid.lastPageTransition, "An unchanged catalog does not reload the page")
+        XCTAssertEqual(activeCells(), active)
+
+        let changedCatalog = sameCatalog + [LunchpadItem.app(app("App5"))]
+        grid.updateItems(
+            changedCatalog,
+            animated: false,
+            invalidatedIconPaths: [],
+            deferWhileInteracting: true
+        )
+        XCTAssertEqual(collectionView.numberOfItems(inSection: 0), 6)
     }
 
     func testCatalogReloadCancelsPendingDragCommit() throws {

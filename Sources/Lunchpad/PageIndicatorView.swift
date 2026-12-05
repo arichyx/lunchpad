@@ -60,31 +60,50 @@ final class PageIndicatorView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// The dot buttons currently shown (diagnostics and tests).
+    var dotButtons: [PageDotButton] {
+        stackView.arrangedSubviews.compactMap { $0 as? PageDotButton }
+    }
+
+    /// Shows `pageCount` dots with `currentPage` highlighted. Existing dots are reused; only the
+    /// difference in count is added or removed, so a page turn only repaints two dots.
     func update(pageCount: Int, currentPage: Int) {
-        displayedPageCount = pageCount
-        invalidateIntrinsicContentSize()
-
-        for view in stackView.arrangedSubviews {
-            stackView.removeArrangedSubview(view)
-            view.removeFromSuperview()
+        let visibleCount = pageCount > 1 ? pageCount : 0
+        if displayedPageCount != visibleCount {
+            displayedPageCount = visibleCount
+            invalidateIntrinsicContentSize()
         }
+        isHidden = visibleCount == 0
 
-        isHidden = pageCount <= 1
-        guard pageCount > 1 else { return }
-
-        for page in 0..<pageCount {
-            let button = PageDotButton()
-            button.tag = page
-            button.isCurrentPage = page == currentPage
-            button.target = self
-            button.action = #selector(selectPage(_:))
-            button.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(equalToConstant: 22),
-                button.heightAnchor.constraint(equalToConstant: 22),
-            ])
+        var buttons = dotButtons
+        while buttons.count > visibleCount, let surplus = buttons.popLast() {
+            stackView.removeArrangedSubview(surplus)
+            surplus.removeFromSuperview()
+        }
+        while buttons.count < visibleCount {
+            let button = makeDotButton(page: buttons.count)
             stackView.addArrangedSubview(button)
+            buttons.append(button)
         }
+        for (page, button) in buttons.enumerated() {
+            let isCurrent = page == currentPage
+            if button.isCurrentPage != isCurrent {
+                button.isCurrentPage = isCurrent
+            }
+        }
+    }
+
+    private func makeDotButton(page: Int) -> PageDotButton {
+        let button = PageDotButton()
+        button.tag = page
+        button.target = self
+        button.action = #selector(selectPage(_:))
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 22),
+            button.heightAnchor.constraint(equalToConstant: 22),
+        ])
+        return button
     }
 
     @objc private func selectPage(_ sender: NSButton) {

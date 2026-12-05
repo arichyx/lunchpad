@@ -35,6 +35,46 @@ final class LunchpadSearchField: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(textField)
     }
 
+    /// Whether this field's editor currently receives keyboard input.
+    var hasKeyboardFocus: Bool {
+        guard let window, let editor = textField.currentEditor() else { return false }
+        return window.firstResponder === editor
+    }
+
+    /// Makes the field the window's first responder with a caret after the existing query.
+    func focus() {
+        guard let window, !hasKeyboardFocus else { return }
+        guard window.makeFirstResponder(textField) else { return }
+        // Becoming first responder selects the whole query; keep a caret at the end instead so
+        // a forwarded keystroke appends to the query rather than replacing it.
+        if let editor = textField.currentEditor() {
+            editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+        }
+    }
+
+    /// Focuses the field and delivers `event` to its field editor. The original key event is
+    /// forwarded, not its characters, so an active input method composes it normally.
+    func deliverTyping(_ event: NSEvent) {
+        focus()
+        textField.currentEditor()?.keyDown(with: event)
+    }
+
+    /// The placeholder currently shown while the query is empty.
+    var placeholder: String {
+        textField.placeholderAttributedString?.string ?? ""
+    }
+
+    /// Sets the placeholder that describes what the query searches.
+    func setPlaceholder(_ placeholder: String) {
+        textField.placeholderAttributedString = NSAttributedString(
+            string: placeholder,
+            attributes: [
+                .foregroundColor: NSColor.white.withAlphaComponent(0.48),
+                .font: NSFont.systemFont(ofSize: 14, weight: .regular),
+            ]
+        )
+    }
+
     private func setup() {
         wantsLayer = true
         layer?.cornerRadius = 5
@@ -84,19 +124,14 @@ final class LunchpadSearchField: NSView, NSTextFieldDelegate {
         ])
     }
 
+    /// Refreshes the localized icon descriptions. The owner sets the placeholder separately
+    /// because it depends on whether a folder is open.
     func refreshLocalizedContent(_ localizer: AppLocalizer) {
         let symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         searchIcon.image = NSImage(
             systemSymbolName: "magnifyingglass",
             accessibilityDescription: localizer.string("search.accessibility")
         )?.withSymbolConfiguration(symbolConfiguration)
-        textField.placeholderAttributedString = NSAttributedString(
-            string: localizer.string("search.placeholder"),
-            attributes: [
-                .foregroundColor: NSColor.white.withAlphaComponent(0.48),
-                .font: NSFont.systemFont(ofSize: 14, weight: .regular),
-            ]
-        )
         clearButton.image = NSImage(
             systemSymbolName: "xmark.circle.fill",
             accessibilityDescription: localizer.string("search.clear.accessibility")

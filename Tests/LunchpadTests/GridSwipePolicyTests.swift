@@ -68,6 +68,38 @@ final class GridSwipePolicyTests: XCTestCase {
             "Neither distance nor velocity crosses a threshold"
         )
     }
+
+    func testSettleDurationGrowsWithDistanceWithinBounds() {
+        let short = GridSwipePolicy.settleAnimation(distance: 40, velocity: 0, pageWidth: 1600)
+        let full = GridSwipePolicy.settleAnimation(distance: 1600, velocity: 0, pageWidth: 1600)
+        XCTAssertLessThan(short.duration, full.duration)
+        XCTAssertGreaterThanOrEqual(short.duration, GridSwipePolicy.minimumSettleDuration)
+        XCTAssertEqual(full.duration, GridSwipePolicy.maximumSettleDuration, accuracy: 0.001)
+    }
+
+    func testSettleLeavesAtTheReleaseVelocity() {
+        let animation = GridSwipePolicy.settleAnimation(distance: 400, velocity: 1000, pageWidth: 1600)
+        let expectedSlope = 1000 * CGFloat(animation.duration) / 400
+        XCTAssertEqual(animation.initialSlope, expectedSlope, accuracy: 0.001)
+        XCTAssertEqual(animation.c2x, 0.2)
+        XCTAssertEqual(animation.c2y, 1, "The motion ends at rest")
+    }
+
+    func testFastSettleKeepsControlPointsInsideTheUnitSquare() {
+        let animation = GridSwipePolicy.settleAnimation(distance: 100, velocity: 3000, pageWidth: 1600)
+        let expectedSlope = 3000 * CGFloat(animation.duration) / 100
+        XCTAssertEqual(animation.initialSlope, expectedSlope, accuracy: 0.01)
+        XCTAssertGreaterThan(animation.c1x, 0)
+        XCTAssertLessThanOrEqual(animation.c1x, 1)
+        XCTAssertLessThanOrEqual(animation.c1y, 1)
+    }
+
+    func testSettleIgnoresSpeedAwayFromTheDestination() {
+        let paused = GridSwipePolicy.settleAnimation(distance: 300, velocity: 0, pageWidth: 1600)
+        let reversed = GridSwipePolicy.settleAnimation(distance: 300, velocity: -800, pageWidth: 1600)
+        XCTAssertEqual(paused.initialSlope, 0)
+        XCTAssertEqual(reversed, paused)
+    }
 }
 
 /// State-machine tests for the shared swipe gesture tracker.
@@ -484,10 +516,11 @@ final class GridSwipeInteractionTests: XCTestCase {
             ))
         )
 
-        let searchField = try XCTUnwrap(
-            grid.subviews.compactMap { $0 as? LunchpadSearchField }.first
+        XCTAssertEqual(
+            grid.openFolderIdentifier,
+            "folder.incoming",
+            "The incoming folder should open instead of closing Lunchpad"
         )
-        XCTAssertTrue(searchField.isHidden, "The incoming folder should open instead of closing Lunchpad")
         XCTAssertEqual(backgroundClicks, 0)
         XCTAssertFalse(grid.isSwipePagingActive)
         XCTAssertFalse(collectionView.isSwipeStandby)
@@ -626,6 +659,133 @@ final class GridSwipeInteractionTests: XCTestCase {
     /// Drives the collection view's internal trackpad handler; phase-bearing scroll events
     /// cannot be synthesized through public NSEvent initializers.
     private var wheelClock: TimeInterval = 0
+
+    private var pagerView: IconGridView.SwipePagerView? {
+        grid.subviews.compactMap { $0 as? IconGridView.SwipePagerView }.first
+    }
+
+    func testPageTurnSlidesFullWidthPagesAndCommitsImmediately() throws {
+        try XCTSkipUnless(collectionView.frame.width > 100)
+
+        grid.showNextPage()
+
+        XCTAssertNil(grid.lastPageTransition, "No grid-width push transition")
+        XCTAssertTrue(grid.isSwipeSettling)
+        XCTAssertEqual(grid.currentPage, 1, "Input during the slide resolves on the new page")
+        XCTAssertEqual(try XCTUnwrap(pagerView).alphaValue, 1)
+        XCTAssertTrue(collectionView.isSwipeStandby)
+        let animation = try XCTUnwrap(grid.lastSwipeSettleAnimation)
+        XCTAssertEqual(animation.duration, GridSwipePolicy.maximumSettleDuration, accuracy: 0.001)
+
+        pump(0.5)
+        XCTAssertFalse(grid.isSwipeSettling)
+        XCTAssertFalse(grid.isSwipePagingActive)
+        XCTAssertFalse(collectionView.isSwipeStandby)
+        XCTAssertEqual(try XCTUnwrap(pagerView).alphaValue, 0, "Finished pages stay installed, hidden")
+        XCTAssertEqual(grid.currentPage, 1)
+    }
+
+    func testPageDotJumpPlacesTheDestinationBesideTheCurrentPage() throws {
+        makeGrid(itemCount: 105)
+        try XCTSkipUnless(collectionView.frame.width > 100)
+        let indicator = try XCTUnwrap(grid.subviews.compactMap { $0 as? PageIndicatorView }.first)
+        let dots = indicator.dotButtons
+        XCTAssertEqual(dots.count, 3)
+
+        dots[2].performClick(nil)
+
+        XCTAssertEqual(grid.currentPage, 2)
+        XCTAssertTrue(grid.isSwipeSettling)
+        let pages = try XCTUnwrap(pagerView?.subviews.first?.subviews)
+        XCTAssertEqual(pages.count, 2, "Only the current and destination pages slide")
+        XCTAssertEqual(pages[1].frame.minX - pages[0].frame.minX, grid.bounds.width, accuracy: 0.5)
+        pump(0.5)
+        XCTAssertFalse(grid.isSwipePagingActive)
+    }
+
+    func testIdleLauncherPrebuildsSwipePagesAndASwipeReusesThem() throws {
+        try XCTSkipUnless(collectionView.frame.width > 100)
+        // Prewarming only runs for a launcher that is on screen.
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        pump(0.6)
+
+        XCTAssertTrue(grid.hasPrebuiltSwipePages)
+        let prebuilt = try XCTUnwrap(pagerView)
+        XCTAssertEqual(prebuilt.alphaValue, 0, "Prebuilt pages stay invisible")
+        XCTAssertFalse(collectionView.isSwipeStandby)
+        XCTAssertNil(prebuilt.hitTest(NSPoint(x: 10, y: 10)))
+
+        let start = try XCTUnwrap(backgroundPoint())
+        try swipeBackground(from: start, dx: -60)
+
+        XCTAssertTrue(grid.isSwipePagingActive)
+        XCTAssertTrue(pagerView === prebuilt, "The swipe reveals the prebuilt pages")
+        XCTAssertEqual(prebuilt.alphaValue, 1)
+    }
+
+    func testSwipeReleaseLeavesAtTheReleaseSpeed() throws {
+        try XCTSkipUnless(collectionView.frame.width > 100)
+        let start = try XCTUnwrap(backgroundPoint())
+        let threshold = grid.bounds.width * GridSwipePolicy.commitFraction
+        let dx = -threshold - 40
+
+        collectionView.mouseDown(with: try XCTUnwrap(collectionEvent(.leftMouseDown, at: start, timestamp: 0)))
+        for step in 1...10 {
+            collectionView.mouseDragged(
+                with: try XCTUnwrap(collectionEvent(
+                    .leftMouseDragged,
+                    at: NSPoint(x: start.x + dx * CGFloat(step) / 10, y: start.y),
+                    timestamp: 0.02 * Double(step)
+                ))
+            )
+        }
+        collectionView.mouseUp(
+            with: try XCTUnwrap(collectionEvent(
+                .leftMouseUp,
+                at: NSPoint(x: start.x + dx, y: start.y),
+                timestamp: 0.21
+            ))
+        )
+
+        let animation = try XCTUnwrap(grid.lastSwipeSettleAnimation)
+        let remaining = grid.bounds.width + dx
+        let releaseSpeed = animation.initialSlope * remaining / CGFloat(animation.duration)
+        // Ten samples of the same step converge on the finger speed; the curve leaves at it.
+        let fingerSpeed = abs(dx) / 10 / 0.02
+        XCTAssertGreaterThan(releaseSpeed, fingerSpeed * 0.8)
+        XCTAssertLessThan(releaseSpeed, fingerSpeed * 1.05)
+        pump(0.5)
+        XCTAssertEqual(grid.currentPage, 1)
+    }
+
+    func testSnapshotLabelsWrapLikeTheirCells() throws {
+        makeGrid(itemCount: 70, firstItemName: "An Application With A Long Name That Wraps")
+        try XCTSkipUnless(collectionView.frame.width > 100)
+        let cell = try XCTUnwrap(collectionView.item(at: IndexPath(item: 0, section: 0)))
+        let cellLabel = try XCTUnwrap(cell.view.subviews.compactMap { $0 as? NSTextField }.first)
+        cell.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(cellLabel.maximumNumberOfLines, 2)
+
+        // Idle prewarming builds the snapshots at rest, exactly over the real cells.
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        pump(0.6)
+        let currentPage = try XCTUnwrap(pagerView?.subviews.first?.subviews.first)
+        let snapshotLabel = try XCTUnwrap(
+            currentPage.subviews.first?.subviews.compactMap { $0 as? NSTextField }.first
+        )
+
+        XCTAssertEqual(snapshotLabel.maximumNumberOfLines, cellLabel.maximumNumberOfLines)
+        XCTAssertTrue(snapshotLabel.cell?.wraps ?? false)
+        let cellRect = cellLabel.convert(cellLabel.bounds, to: nil)
+        let snapshotRect = snapshotLabel.convert(snapshotLabel.bounds, to: nil)
+        XCTAssertGreaterThan(cellRect.height, 20, "The long name takes two lines in the cell")
+        XCTAssertEqual(snapshotRect.minX, cellRect.minX, accuracy: 0.5)
+        XCTAssertEqual(snapshotRect.minY, cellRect.minY, accuracy: 0.5)
+        XCTAssertEqual(snapshotRect.width, cellRect.width, accuracy: 0.5)
+        XCTAssertEqual(snapshotRect.height, cellRect.height, accuracy: 0.5)
+    }
 
     private func wheel(_ deltaX: CGFloat, _ phase: NSEvent.Phase, dt: TimeInterval) {
         wheelClock += dt

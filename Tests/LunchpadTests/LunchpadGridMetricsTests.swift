@@ -104,9 +104,67 @@ final class LunchpadGridMetricsTests: XCTestCase {
         XCTAssertEqual(layout.itemSize, grid.metrics.itemSize)
     }
 
-    private func totalHeight(of metrics: LunchpadGridMetrics, insets: NSEdgeInsets) -> CGFloat {
-        insets.top + metrics.topPadding + LunchpadGridMetrics.searchHeight
-            + metrics.searchToGridSpacing
+    func testFolderTitleRowFitsOnASmallDisplay() {
+        let root = LunchpadGridMetrics.fitting(
+            availableWidth: 1024,
+            availableHeight: 605,
+            insets: notchInsets
+        )
+        let folder = LunchpadGridMetrics.fitting(
+            availableWidth: 1024,
+            availableHeight: 605,
+            insets: notchInsets,
+            reservesFolderTitle: true
+        )
+
+        XCTAssertLessThan(folder.scale, root.scale, "The title row costs grid height")
+        XCTAssertLessThanOrEqual(
+            totalHeight(of: folder, insets: notchInsets, reservesFolderTitle: true),
+            605.5
+        )
+    }
+
+    func testFolderTitleSitsCloserToTheGridThanToTheSearchField() {
+        let roomy = LunchpadGridMetrics.fitting(
+            availableWidth: 1728,
+            availableHeight: 1117,
+            insets: notchInsets,
+            reservesFolderTitle: true
+        )
+        XCTAssertEqual(roomy.searchToFolderTitleSpacing, 20)
+        XCTAssertEqual(roomy.folderTitleToGridSpacing, 24)
+
+        let compact = LunchpadGridMetrics.fitting(
+            availableWidth: 1024,
+            availableHeight: 605,
+            insets: notchInsets,
+            reservesFolderTitle: true
+        )
+        XCTAssertGreaterThanOrEqual(compact.searchToFolderTitleSpacing, 10)
+        XCTAssertLessThan(compact.searchToFolderTitleSpacing, compact.folderTitleToGridSpacing)
+    }
+
+    func testFolderTitleRowKeepsFullScaleOnALargeDisplay() {
+        let folder = LunchpadGridMetrics.fitting(
+            availableWidth: 1728,
+            availableHeight: 1117,
+            insets: notchInsets,
+            reservesFolderTitle: true
+        )
+        XCTAssertEqual(folder.scale, 1)
+    }
+
+    private func totalHeight(
+        of metrics: LunchpadGridMetrics,
+        insets: NSEdgeInsets,
+        reservesFolderTitle: Bool = false
+    ) -> CGFloat {
+        let searchToGrid = reservesFolderTitle
+            ? metrics.searchToFolderTitleSpacing + LunchpadGridMetrics.folderTitleHeight
+                + metrics.folderTitleToGridSpacing
+            : metrics.searchToGridSpacing
+        return insets.top + metrics.topPadding + LunchpadGridMetrics.searchHeight
+            + searchToGrid
             + CGFloat(LunchpadGridMetrics.rows) * metrics.itemSize.height
             + metrics.gridToPageSpacing + LunchpadGridMetrics.pageIndicatorHeight
             + metrics.bottomPadding + insets.bottom

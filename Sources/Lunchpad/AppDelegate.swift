@@ -458,7 +458,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showLunchpad(targetScreen: NSScreen?) {
-        guard let window, !window.isVisible else { return }
+        // A launcher that is fading out counts as hidden, so the activation presents it again.
+        guard let window, !window.isPresented else { return }
         settingsWindowController?.window?.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.show(on: targetScreen)
@@ -578,7 +579,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window?.update(
             items: presentedItems(from: latestItems),
             catalogChanged: catalogChanged,
-            invalidatedIconPaths: invalidatedIconPaths
+            invalidatedIconPaths: invalidatedIconPaths,
+            isBackgroundRefresh: true
         )
     }
 
@@ -624,7 +626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleLunchpad() {
         guard let window else { return }
-        if window.isVisible {
+        if window.isPresented {
             window.close()
         } else {
             showLunchpad()

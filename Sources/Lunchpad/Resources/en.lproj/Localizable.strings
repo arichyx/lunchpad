@@ -2,6 +2,7 @@
 "menu.settings" = "Settings…";
 "menu.quit" = "Quit Lunchpad";
 "search.placeholder" = "Search";
+"search.folder.placeholder" = "Search in “%@”";
 "search.accessibility" = "Search";
 "search.clear.accessibility" = "Clear Search";
 "search.empty" = "No applications found";

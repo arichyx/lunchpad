@@ -98,7 +98,20 @@ Lunchpad SHALL treat FSEvents as invalidation signals and SHALL reconcile the ca
 #### Scenario: FSEvents reports dropped history
 
 - **WHEN** FSEvents reports dropped events, wrapped identifiers, or a required subtree rescan
-- **THEN** Lunchpad performs a recovery scan and invalidates the full icon cache
+- **THEN** Lunchpad performs a recovery scan and refreshes every application icon
+
+#### Scenario: An application is removed or replaced in place
+
+- **WHEN** an application bundle is removed, or replaced by a bundle at the same path, and FSEvents
+  reports only the containing directory
+- **THEN** Lunchpad refreshes the icons of the bundles whose stable snapshot fingerprints were
+  added, removed, or changed, and keeps every other cached icon
+
+#### Scenario: An icon is refreshed
+
+- **WHEN** an application's icon must be refreshed
+- **THEN** Lunchpad keeps showing the previous icon until the replacement has loaded off the main
+  thread, then updates every visible occurrence of that icon in place
 
 #### Scenario: A monitored root moves or disappears
 
@@ -130,3 +143,29 @@ Catalog or layout persistence failures SHALL NOT terminate the resident Lunchpad
 
 - **WHEN** a later catalog refresh encounters an error
 - **THEN** Lunchpad preserves the current interface and waits for a subsequent filesystem event to retry
+
+### Requirement: Uninterrupted background refresh
+
+A background catalog refresh SHALL NOT interrupt an interaction that is in progress in the visible
+launcher.
+
+#### Scenario: Refresh arrives during an interaction
+
+- **WHEN** a background catalog refresh completes while the user is pressing or dragging an icon,
+  swiping, or watching a page settle or slide
+- **THEN** Lunchpad keeps the interaction running and applies the newest pending refresh once the
+  interaction has ended
+
+#### Scenario: Refresh does not change the presented catalog
+
+- **WHEN** a background catalog refresh produces the same applications, names, paths, folders, and
+  search aliases that are already presented
+- **THEN** Lunchpad refreshes only the affected icons in place and keeps the current page, the
+  keyboard-active item, and any gesture unchanged
+
+#### Scenario: User edit follows a deferred refresh
+
+- **WHEN** a drag commit, folder rename, folder deletion, or preference change updates the
+  presented catalog while a background refresh is pending
+- **THEN** Lunchpad applies the user edit immediately and also performs the pending refresh's icon
+  updates

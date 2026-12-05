@@ -110,6 +110,8 @@ final class LunchpadCollectionView: NSCollectionView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        // Runs after the release is handled, so the grid sees the press as finished.
+        defer { onPointerReleased?() }
         let point = convert(event.locationInWindow, from: nil)
 
         // An activated swipe reports its release through the tracker's `onEnded`.
@@ -156,6 +158,12 @@ final class LunchpadCollectionView: NSCollectionView {
 
     /// Whether a swipe gesture started in this view is still tracking.
     var isSwipeTracking: Bool { swipeTracker.isActive }
+
+    /// Whether a press that began in this view has not been released or cancelled yet.
+    var isPointerDown: Bool { pressedIndexPath != nil || pressedOnBackground }
+
+    /// Called after every mouse-up this view handles.
+    var onPointerReleased: (() -> Void)?
 
     /// True while the swipe pager stands in for this view's content. The view must stay
     /// visible to AppKit — hiding the view that received mouse-down severs drag and mouse-up

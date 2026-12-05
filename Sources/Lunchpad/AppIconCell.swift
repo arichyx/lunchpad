@@ -119,19 +119,8 @@ final class AppIconCache: @unchecked Sendable {
         return nil
     }
 
-    /// In-place upgrades reuse paths, so path-keyed icons require explicit invalidation.
-    func invalidateAll() {
-        cache.removeAllObjects()
-        loadQueue.async { [self] in
-            loadState.pendingURLs.removeAll()
-            loadState.queuedURLs.removeAll()
-            // A load already executing when the immediate invalidation ran may have inserted an
-            // obsolete image afterward. Clear again on the serialized load queue before any new
-            // prewarm request can run.
-            cache.removeAllObjects()
-        }
-    }
-
+    /// Drops the icons of removed bundles. Bundles that changed in place use `refresh(urls:completion:)`
+    /// instead, which keeps the old icon visible until the new one is ready.
     func invalidate(paths: Set<String>) {
         for path in paths {
             cache.removeObject(forKey: path as NSString)
@@ -140,9 +129,32 @@ final class AppIconCache: @unchecked Sendable {
             loadState.pendingURLs.removeAll { paths.contains($0.path) }
             for path in paths {
                 loadState.queuedURLs.remove(URL(fileURLWithPath: path))
-                // Match invalidateAll's second pass: discard a value written by an in-flight
-                // loader after the caller's immediate removal.
+                // Discard a value an in-flight loader wrote after the caller's immediate removal.
                 cache.removeObject(forKey: path as NSString)
+            }
+        }
+    }
+
+    /// Reloads the icons at `urls` on the load queue while their cached images stay in place, then
+    /// replaces them and reports the refreshed paths on the main actor. A bundle that changed in
+    /// place keeps showing its previous icon until the replacement is ready, so nothing has to
+    /// load synchronously on the main thread in the meantime.
+    func refresh(
+        urls: [URL],
+        completion: @escaping @MainActor @Sendable (Set<String>) -> Void
+    ) {
+        guard !urls.isEmpty else { return }
+        loadQueue.async { [self] in
+            var refreshed = Set<String>()
+            for url in urls {
+                let icon = iconLoader(url)
+                icon.size = NSSize(width: 80, height: 80)
+                cache.setObject(icon, forKey: url.path as NSString)
+                refreshed.insert(url.path)
+            }
+            let paths = refreshed
+            Task { @MainActor in
+                completion(paths)
             }
         }
     }
@@ -268,6 +280,8 @@ final class AppIconCell: NSCollectionViewItem {
     private var sizeConstraints: [NSLayoutConstraint] = []
     private var labelTopConstraint: NSLayoutConstraint!
     private var appliedMetrics: LunchpadGridMetrics?
+    /// The item this cell currently represents.
+    private var item: LunchpadItem?
 
     /// A rounded translucent highlight behind the icon that composes with pressed alpha feedback.
     /// Setting it always re-applies the value, so reused cells cannot retain a stale active state.
@@ -366,6 +380,7 @@ final class AppIconCell: NSCollectionViewItem {
     func configure(with item: LunchpadItem) {
         // Reused collection items must not inherit a transfer preview's hidden label or opacity.
         setCrossPageTransferAppearance(false, animated: false)
+        self.item = item
         label.stringValue = item.name
 
         switch item {
@@ -383,6 +398,21 @@ final class AppIconCell: NSCollectionViewItem {
         // Apply the current keyboard-active flag on every configuration so reused cells
         // cannot carry the previous item's highlight.
         applyKeyboardActiveAppearance()
+    }
+
+    /// Repaints the icon, or a folder's preview tiles, when one of their applications is among
+    /// `changedPaths`, leaving the label, highlight, and frame untouched.
+    func refreshIcons(changedPaths: Set<String>) {
+        guard let item else { return }
+        switch item {
+        case .app(let app):
+            guard changedPaths.contains(app.url.path) else { return }
+            iconView.image = AppIconCache.shared.icon(for: app.url)
+        case .folder(let folder):
+            let previews = Array(folder.apps.prefix(9))
+            guard previews.contains(where: { changedPaths.contains($0.url.path) }) else { return }
+            folderIconView.configure(with: previews)
+        }
     }
 
     /// A displaced item remains identifiable at the screen edge, but its reduced opacity and
